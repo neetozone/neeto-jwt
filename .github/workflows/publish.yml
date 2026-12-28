@@ -142,11 +142,12 @@ jobs:
             SHA=$(git log -1 --format=%H -G'^  "version":' -- js/package.json)
             FROM_VERSION_PR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq "any(.[]; .merge_commit_sha == \"$SHA\" and
               .head.ref == \"bump-version\" and .user.login == \"github-actions[bot]\")")
-            if [ "$FROM_VERSION_PR" != true ] || [ "$(.github/scripts/next_version.sh "$SHA")" != "$VERSION" ]; then
+            PENDING=$(.github/scripts/next_version.sh "$SHA")
+            if [ "$FROM_VERSION_PR" != true ] || [ "$PENDING" != "$VERSION" ]; then
               echo "::error::js/package.json already says $VERSION, but no release of it is pending. Set it back to the last released version in a PR; merging that opens a new version PR."
               exit 1
             fi
-            echo "$VERSION is not published yet. Rerun its Publish run if it failed; that also opens the next version PR."
+            echo "The release of $VERSION is not finished. Rerun its Publish run if it failed; that also opens the next version PR."
             exit 0
           fi
 
