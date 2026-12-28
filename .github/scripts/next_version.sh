@@ -8,7 +8,8 @@ COMMITS=$(git rev-list "$LAST_TAG..$1")
 LABELS=""
 for SHA in $COMMITS; do
   LABELS+=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq ".[] |
-    select(.merge_commit_sha == \"$SHA\" and .user.login != \"github-actions[bot]\") | .labels[].name")$'\n'
+    select(.merge_commit_sha == \"$SHA\") |
+    select(.head.ref != \"bump-version\" or .user.login != \"github-actions[bot]\") | .labels[].name")$'\n'
 done
 
 IFS=. read -r MAJOR MINOR PATCH <<< "${LAST_TAG#v}"

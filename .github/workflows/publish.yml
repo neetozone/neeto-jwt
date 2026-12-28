@@ -48,23 +48,37 @@ jobs:
         run: |
           VERSION=$(jq -r .version js/package.json)
           TAGGED=$(git rev-parse --quiet --verify "refs/tags/v$VERSION^{commit}" || true)
-          if [ -z "$TAGGED" ]; then
+          if [ -n "$TAGGED" ] && [ "$TAGGED" != "$RELEASE_SHA" ]; then
+            echo "::error::v$VERSION already points to $TAGGED, not $RELEASE_SHA."
+            exit 1
+          fi
+
+          NPM=$(npm view neeto-jwt versions dist-tags.latest --json)
+          PUBLISHED=$(jq --arg version "$VERSION" '.versions | arrays | index($version) != null' <<< "$NPM")
+          LATEST=$(jq -r '."dist-tags.latest" | strings' <<< "$NPM")
+          if [ -z "$PUBLISHED" ] || [ -z "$LATEST" ]; then
+            echo "::error::Unexpected response from npm."
+            exit 1
+          fi
+
+          if [ "$PUBLISHED" = true ]; then
+            GIT_HEAD=$(npm view "neeto-jwt@$VERSION" gitHead)
+            if [ "$GIT_HEAD" != "$RELEASE_SHA" ]; then
+              echo "::error::npm has $VERSION from ${GIT_HEAD:-an unknown commit}, not $RELEASE_SHA."
+              exit 1
+            fi
+          elif [ "$(printf '%s\n' "$VERSION" "$LATEST" | sort -V | tail -n 1)" = "$LATEST" ]; then
+            echo "::warning::Not publishing $VERSION: npm already has $LATEST."
+            exit 0
+          else
             NEEDED=$(.github/scripts/next_version.sh "$RELEASE_SHA")
             if [ "$NEEDED" != "$VERSION" ]; then
               echo "::warning::Not publishing $VERSION: the merged labels need ${NEEDED:-no release}."
               exit 0
             fi
-          elif [ "$TAGGED" != "$RELEASE_SHA" ]; then
-            echo "::error::v$VERSION already points to $TAGGED, not $RELEASE_SHA."
-            exit 1
+            echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
-          PUBLISH=$(npm view neeto-jwt versions --json | jq --arg version "$VERSION" \
-            'if type == "array" then index($version) == null else error("unexpected npm response") end')
-          {
-            echo "tag=v$VERSION"
-            echo "tagged=$TAGGED"
-            echo "publish=$PUBLISH"
-          } >> "$GITHUB_OUTPUT"
+          if [ -z "$TAGGED" ]; then echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"; fi
 
       - name: Generate production build
         if: ${{ steps.version.outputs.publish == 'true' }}
@@ -82,9 +96,9 @@ jobs:
           echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > .npmrc
           npm publish
 
-      # Last, so a tag always means the version is on npm and an older release can't be retried after a newer one.
+      # Last, so a tag always means the version is on npm. A rerun adds a tag that failed here.
       - name: Tag the merged commit
-        if: ${{ steps.version.outputs.tag != '' && steps.version.outputs.tagged == '' }}
+        if: ${{ steps.version.outputs.tag != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
@@ -124,10 +138,12 @@ jobs:
             exit 0
           fi
           if [ "$VERSION" = "$(jq -r .version js/package.json)" ]; then
-            MERGED=$(gh pr list --state merged --base main --head bump-version --author app/github-actions \
-              --json title --jq "any(.[]; .title == \"Bump version to $VERSION\")")
-            if [ "$MERGED" != true ]; then
-              echo "::error::js/package.json already says $VERSION, but no version PR set it. Restore the released version."
+            # Rerunning Publish only helps if a version PR set this version and its own commit still needs it.
+            SHA=$(git log -1 --format=%H -G'^  "version":' -- js/package.json)
+            FROM_VERSION_PR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq "any(.[]; .merge_commit_sha == \"$SHA\" and
+              .head.ref == \"bump-version\" and .user.login == \"github-actions[bot]\")")
+            if [ "$FROM_VERSION_PR" != true ] || [ "$(.github/scripts/next_version.sh "$SHA")" != "$VERSION" ]; then
+              echo "::error::js/package.json already says $VERSION, but no release of it is pending. Set it back to the last released version in a PR; merging that opens a new version PR."
               exit 1
             fi
             echo "$VERSION is not published yet. Rerun its Publish run if it failed; that also opens the next version PR."
