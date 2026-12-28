@@ -8,6 +8,10 @@ on:
 
 permissions: {}
 
+defaults:
+  run:
+    shell: bash # also fails a step when a command in a pipe fails
+
 jobs:
   publish_js:
     name: "Create release for JS client"
@@ -20,6 +24,8 @@ jobs:
     permissions:
       contents: write
       pull-requests: read
+    concurrency:
+      group: publish-js
     env:
       RELEASE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
     steps:
@@ -52,7 +58,8 @@ jobs:
             echo "::error::v$VERSION already points to $TAGGED, not $RELEASE_SHA."
             exit 1
           fi
-          PUBLISH=$(npm view neeto-jwt versions --json | jq --arg version "$VERSION" 'index($version) == null')
+          PUBLISH=$(npm view neeto-jwt versions --json | jq --arg version "$VERSION" \
+            'if type == "array" then index($version) == null else error("unexpected npm response") end')
           {
             echo "tag=v$VERSION"
             echo "tagged=$TAGGED"
@@ -66,13 +73,6 @@ jobs:
           yarn install --frozen-lockfile
           yarn build
 
-      - name: Tag the merged commit
-        if: ${{ steps.version.outputs.publish == 'true' && steps.version.outputs.tagged == '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$RELEASE_SHA" --silent
-
       - name: Publish the package on NPM
         if: ${{ steps.version.outputs.publish == 'true' }}
         working-directory: ./js
@@ -81,6 +81,14 @@ jobs:
         run: |
           echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > .npmrc
           npm publish
+
+      # Last, so a tag always means the version is on npm and an older release can't be retried after a newer one.
+      - name: Tag the merged commit
+        if: ${{ steps.version.outputs.tag != '' && steps.version.outputs.tagged == '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$RELEASE_SHA" --silent
 
   # Runs after every merge and looks at all PRs since the last release, so a cancelled run loses nothing.
   version_pr:
@@ -111,9 +119,18 @@ jobs:
           BOT_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: |
           VERSION=$(.github/scripts/next_version.sh HEAD)
-          # When main already has this version, the run that publishes it opens the next version PR.
-          if [ -z "$VERSION" ] || [ "$VERSION" = "$(jq -r .version js/package.json)" ]; then
+          if [ -z "$VERSION" ]; then
             echo "No version PR needed."
+            exit 0
+          fi
+          if [ "$VERSION" = "$(jq -r .version js/package.json)" ]; then
+            MERGED=$(gh pr list --state merged --base main --head bump-version --author app/github-actions \
+              --json title --jq "any(.[]; .title == \"Bump version to $VERSION\")")
+            if [ "$MERGED" != true ]; then
+              echo "::error::js/package.json already says $VERSION, but no version PR set it. Restore the released version."
+              exit 1
+            fi
+            echo "$VERSION is not published yet. Rerun its Publish run if it failed; that also opens the next version PR."
             exit 0
           fi
 
@@ -131,7 +148,7 @@ jobs:
           git push --force-with-lease="bump-version:$OLD_SHA" origin bump-version
 
           TITLE="Bump version to $VERSION"
-          BODY="Merging this PR tags v$VERSION and publishes it to npm. It includes everything merged to main by then."
+          BODY="Merging this PR publishes v$VERSION to npm and tags it. It includes everything merged to main by then."
           PR=$(gh pr list --head bump-version --base main --state open --json number,isCrossRepository \
             --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
           if [ -n "$PR" ]; then

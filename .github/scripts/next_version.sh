@@ -5,9 +5,11 @@ set -euo pipefail
 
 LAST_TAG=$(git for-each-ref --count=1 --sort=-v:refname --format='%(refname:short)' 'refs/tags/v[0-9]*')
 COMMITS=$(git rev-list "$LAST_TAG..$1")
-LABELS=$(gh pr list --state merged --base main --limit 200 --json mergeCommit,labels |
-  jq -r --arg commits "$COMMITS" '($commits | split("\n")) as $commits |
-    .[] | select(.mergeCommit.oid as $oid | $commits | index($oid)) | .labels[].name')
+LABELS=""
+for SHA in $COMMITS; do
+  LABELS+=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq ".[] |
+    select(.merge_commit_sha == \"$SHA\" and .user.login != \"github-actions[bot]\") | .labels[].name")$'\n'
+done
 
 IFS=. read -r MAJOR MINOR PATCH <<< "${LAST_TAG#v}"
 if grep -qx major <<< "$LABELS"; then
