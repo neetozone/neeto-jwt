@@ -4,81 +4,129 @@ on:
     branches:
       - main
     types: [closed]
+  push:
+    branches:
+      - main
+    paths:
+      - js/package.json
+
+permissions: {}
 
 jobs:
-  publish_js:
-    name: "Create release for JS client"
+  version_pr:
+    name: "Open version PR"
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ./js
-
     if: >-
-      ${{ github.event.pull_request.merged == true && (
+      ${{ github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.ref != 'bump-version' && (
       contains(github.event.pull_request.labels.*.name, 'patch') ||
       contains(github.event.pull_request.labels.*.name, 'minor') ||
       contains(github.event.pull_request.labels.*.name, 'major') ) }}
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: version-pr
     steps:
-      - name: Checkout the repository
+      - name: Checkout main
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
-          token: ${{ secrets.RELEASE_PAT }}
+          ref: main
           fetch-depth: 0
-
-      - name: Setup git user
-        run: |
-          git config user.name "neetobot"
-          git config user.email "neetobot.github@neeto.com"
 
       - name: Setup NodeJS LTS version
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version-file: ".nvmrc"
 
-      - name: Setup the project
-        run: yarn install
+      - name: Open or update the version PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMP: >-
+            ${{ contains(github.event.pull_request.labels.*.name, 'major') && 'major' ||
+            contains(github.event.pull_request.labels.*.name, 'minor') && 'minor' || 'patch' }}
+        run: |
+          VERSION=$(cd js && npm version "$BUMP" --no-git-tag-version)
+          VERSION=${VERSION#v}
+
+          # An open version PR may already ask for a bigger bump than this one.
+          PR=$(gh pr list --head bump-version --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$PR" ]; then
+            OPEN_VERSION=$(git show origin/bump-version:js/package.json | jq -r .version)
+            VERSION=$(printf '%s\n' "$VERSION" "$OPEN_VERSION" | sort -V | tail -n 1)
+            (cd js && npm version "$VERSION" --no-git-tag-version --allow-same-version)
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B bump-version
+          git commit -m "Bump version to $VERSION" js/package.json
+          git push --force origin bump-version
+
+          TITLE="Bump version to $VERSION"
+          BODY="Merging this PR tags v$VERSION and publishes it to npm. It includes everything merged to main by then."
+          if [ -n "$PR" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$PR" -f title="$TITLE" -f body="$BODY" --silent
+          else
+            gh pr create --base main --head bump-version --title "$TITLE" --body "$BODY"
+          fi
+
+  publish_js:
+    name: "Create release for JS client"
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'push' }}
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-js
+    defaults:
+      run:
+        working-directory: ./js
+    steps:
+      - name: Checkout the repository
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup NodeJS LTS version
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Check whether this version is already published
+        id: version
+        run: |
+          VERSION=$(jq -r .version package.json)
+          PUBLISHED=$(npm view neeto-jwt versions --json | jq --arg version "$VERSION" 'index($version) != null')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "published=$PUBLISHED" >> "$GITHUB_OUTPUT"
 
       - name: Generate production build
-        run: yarn build
-
-      - name: Prefix version tag with "v"
-        run: yarn config set version-tag-prefix "v"
-
-      - name: Disable Git commit hooks
-        run: git config core.hooksPath /dev/null
-
-      - name: Bump the patch version and create git tag on release
-        if: ${{ contains(github.event.pull_request.labels.*.name, 'patch') }}
-        run: yarn version --patch
-
-      - name: Bump the minor version and create git tag on release
-        if: ${{ contains(github.event.pull_request.labels.*.name, 'minor') }}
-        run: yarn version --minor
-
-      - name: Bump the major version and create git tag on release
-        if: ${{ contains(github.event.pull_request.labels.*.name, 'major') }}
-        run: yarn version --major
-
-      - name: Get the package version from package.json
-        uses: tyankatsu0105/read-package-version-actions@v1
-        id: package-version
-
-      - name: Create a new version release commit
-        uses: EndBug/add-and-commit@290ea2c423ad77ca9c62ae0f5b224379612c0321 # v10
-        with:
-          message: "New version release"
-          push: false
-
-      - name: Rebase on latest main and push commit and tag
-        working-directory: ${{ github.workspace }}
+        if: ${{ steps.version.outputs.published == 'false' }}
         run: |
-          VERSION=$(node -p "require('./js/package.json').version")
-          git fetch origin main
-          git rebase origin/main
-          git tag -f "v${VERSION}"
-          git push --atomic origin HEAD:main "refs/tags/v${VERSION}"
+          yarn install --frozen-lockfile
+          yarn build
+
+      - name: Tag the merged commit
+        if: ${{ steps.version.outputs.published == 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.version.outputs.version }}
+        run: |
+          TAGGED=$(git rev-parse --quiet --verify "refs/tags/$TAG^{commit}" || true)
+          if [ -z "$TAGGED" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+          elif [ "$TAGGED" != "$GITHUB_SHA" ]; then
+            echo "$TAG already points to $TAGGED, not $GITHUB_SHA." >&2
+            exit 1
+          fi
 
       - name: Publish the package on NPM
+        if: ${{ steps.version.outputs.published == 'false' }}
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          echo "//registry.npmjs.org/:_authToken=${{ secrets.NPM_TOKEN }}" > .npmrc
+          echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > .npmrc
           npm publish

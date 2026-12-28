@@ -11,6 +11,7 @@
 <!---
 ------------- NOTES -------------
 1. Do not add a patch/minor/major label if a release is not required.
+   With one of them, merging opens a "Bump version" PR. Merging that PR publishes to npm.
 2. Strike through the points ~~like this~~ if not applicable.
 
 ------------- FORMAT FOR DESCRIPTION -------------
