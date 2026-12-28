@@ -1,28 +1,93 @@
 name: "Publish"
 on:
-  pull_request:
+  # Unlike pull_request, this can also write after a fork's PR is merged. Only merged code is checked out.
+  pull_request_target:
     branches:
       - main
     types: [closed]
-  push:
-    branches:
-      - main
-    paths:
-      - js/package.json
 
 permissions: {}
 
 jobs:
-  version_pr:
-    name: "Open version PR"
+  publish_js:
+    name: "Create release for JS client"
     runs-on: ubuntu-latest
     if: >-
-      ${{ github.event_name == 'pull_request' &&
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.head.ref != 'bump-version' && (
-      contains(github.event.pull_request.labels.*.name, 'patch') ||
-      contains(github.event.pull_request.labels.*.name, 'minor') ||
-      contains(github.event.pull_request.labels.*.name, 'major') ) }}
+      ${{ github.event.pull_request.merged == true &&
+      github.event.pull_request.head.ref == 'bump-version' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'github-actions[bot]' }}
+    permissions:
+      contents: write
+      pull-requests: read
+    env:
+      RELEASE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+    steps:
+      - name: Checkout the merged version PR
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup NodeJS LTS version
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Check the version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(jq -r .version js/package.json)
+          TAGGED=$(git rev-parse --quiet --verify "refs/tags/v$VERSION^{commit}" || true)
+          if [ -z "$TAGGED" ]; then
+            NEEDED=$(.github/scripts/next_version.sh "$RELEASE_SHA")
+            if [ "$NEEDED" != "$VERSION" ]; then
+              echo "::warning::Not publishing $VERSION: the merged labels need ${NEEDED:-no release}."
+              exit 0
+            fi
+          elif [ "$TAGGED" != "$RELEASE_SHA" ]; then
+            echo "::error::v$VERSION already points to $TAGGED, not $RELEASE_SHA."
+            exit 1
+          fi
+          PUBLISH=$(npm view neeto-jwt versions --json | jq --arg version "$VERSION" 'index($version) == null')
+          {
+            echo "tag=v$VERSION"
+            echo "tagged=$TAGGED"
+            echo "publish=$PUBLISH"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Generate production build
+        if: ${{ steps.version.outputs.publish == 'true' }}
+        working-directory: ./js
+        run: |
+          yarn install --frozen-lockfile
+          yarn build
+
+      - name: Tag the merged commit
+        if: ${{ steps.version.outputs.publish == 'true' && steps.version.outputs.tagged == '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$RELEASE_SHA" --silent
+
+      - name: Publish the package on NPM
+        if: ${{ steps.version.outputs.publish == 'true' }}
+        working-directory: ./js
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > .npmrc
+          npm publish
+
+  # Runs after every merge and looks at all PRs since the last release, so a cancelled run loses nothing.
+  version_pr:
+    name: "Open or update the version PR"
+    needs: publish_js
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && github.event.pull_request.merged == true }}
     permissions:
       contents: write
       pull-requests: write
@@ -43,90 +108,34 @@ jobs:
       - name: Open or update the version PR
         env:
           GH_TOKEN: ${{ github.token }}
-          BUMP: >-
-            ${{ contains(github.event.pull_request.labels.*.name, 'major') && 'major' ||
-            contains(github.event.pull_request.labels.*.name, 'minor') && 'minor' || 'patch' }}
+          BOT_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: |
-          VERSION=$(cd js && npm version "$BUMP" --no-git-tag-version)
-          VERSION=${VERSION#v}
-
-          # An open version PR may already ask for a bigger bump than this one.
-          PR=$(gh pr list --head bump-version --base main --state open --json number --jq '.[0].number // empty')
-          if [ -n "$PR" ]; then
-            OPEN_VERSION=$(git show origin/bump-version:js/package.json | jq -r .version)
-            VERSION=$(printf '%s\n' "$VERSION" "$OPEN_VERSION" | sort -V | tail -n 1)
-            (cd js && npm version "$VERSION" --no-git-tag-version --allow-same-version)
+          VERSION=$(.github/scripts/next_version.sh HEAD)
+          # When main already has this version, the run that publishes it opens the next version PR.
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$(jq -r .version js/package.json)" ]; then
+            echo "No version PR needed."
+            exit 0
           fi
 
+          OLD_SHA=$(git rev-parse --quiet --verify refs/remotes/origin/bump-version || true)
+          if [ -n "$OLD_SHA" ] && [ "$(git log -1 --format=%ae "$OLD_SHA")" != "$BOT_EMAIL" ]; then
+            echo "::error::The bump-version branch has someone else's commits. Rename or delete it, then rerun this job."
+            exit 1
+          fi
+
+          (cd js && npm version "$VERSION" --no-git-tag-version)
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B bump-version
+          git config user.email "$BOT_EMAIL"
+          git checkout --no-track -B bump-version
           git commit -m "Bump version to $VERSION" js/package.json
-          git push --force origin bump-version
+          git push --force-with-lease="bump-version:$OLD_SHA" origin bump-version
 
           TITLE="Bump version to $VERSION"
           BODY="Merging this PR tags v$VERSION and publishes it to npm. It includes everything merged to main by then."
+          PR=$(gh pr list --head bump-version --base main --state open --json number,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
           if [ -n "$PR" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$PR" -f title="$TITLE" -f body="$BODY" --silent
           else
             gh pr create --base main --head bump-version --title "$TITLE" --body "$BODY"
           fi
-
-  publish_js:
-    name: "Create release for JS client"
-    runs-on: ubuntu-latest
-    if: ${{ github.event_name == 'push' }}
-    permissions:
-      contents: write
-    concurrency:
-      group: publish-js
-    defaults:
-      run:
-        working-directory: ./js
-    steps:
-      - name: Checkout the repository
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Setup NodeJS LTS version
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
-        with:
-          node-version-file: ".nvmrc"
-
-      - name: Check whether this version is already published
-        id: version
-        run: |
-          VERSION=$(jq -r .version package.json)
-          PUBLISHED=$(npm view neeto-jwt versions --json | jq --arg version "$VERSION" 'index($version) != null')
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "published=$PUBLISHED" >> "$GITHUB_OUTPUT"
-
-      - name: Generate production build
-        if: ${{ steps.version.outputs.published == 'false' }}
-        run: |
-          yarn install --frozen-lockfile
-          yarn build
-
-      - name: Tag the merged commit
-        if: ${{ steps.version.outputs.published == 'false' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: v${{ steps.version.outputs.version }}
-        run: |
-          TAGGED=$(git rev-parse --quiet --verify "refs/tags/$TAG^{commit}" || true)
-          if [ -z "$TAGGED" ]; then
-            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
-          elif [ "$TAGGED" != "$GITHUB_SHA" ]; then
-            echo "$TAG already points to $TAGGED, not $GITHUB_SHA." >&2
-            exit 1
-          fi
-
-      - name: Publish the package on NPM
-        if: ${{ steps.version.outputs.published == 'false' }}
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > .npmrc
-          npm publish
