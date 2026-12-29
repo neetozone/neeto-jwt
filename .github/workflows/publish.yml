@@ -1,7 +1,7 @@
 name: "Publish"
 on:
   # A merged fork PR gets a read-only token here, so its release waits for the next merge from this repo.
-  # GitHub blocks pull_request_target on public repos.
+  # GitHub blocks pull_request_target on public repos by default.
   pull_request:
     branches:
       - main
