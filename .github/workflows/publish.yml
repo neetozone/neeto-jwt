@@ -1,84 +1,175 @@
 name: "Publish"
 on:
-  pull_request:
+  # Unlike pull_request, this can also write after a fork's PR is merged. Only merged code is checked out.
+  pull_request_target:
     branches:
       - main
     types: [closed]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash # also fails a step when a command in a pipe fails
 
 jobs:
   publish_js:
     name: "Create release for JS client"
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ./js
-
     if: >-
-      ${{ github.event.pull_request.merged == true && (
-      contains(github.event.pull_request.labels.*.name, 'patch') ||
-      contains(github.event.pull_request.labels.*.name, 'minor') ||
-      contains(github.event.pull_request.labels.*.name, 'major') ) }}
+      ${{ github.event.pull_request.merged == true &&
+      github.event.pull_request.head.ref == 'bump-version' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'github-actions[bot]' }}
+    permissions:
+      contents: write
+      pull-requests: read
+    concurrency:
+      group: publish-js
+    env:
+      RELEASE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
     steps:
-      - name: Checkout the repository
+      - name: Checkout the merged version PR
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
-          token: ${{ secrets.RELEASE_PAT }}
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
           fetch-depth: 0
-
-      - name: Setup git user
-        run: |
-          git config user.name "neetobot"
-          git config user.email "neetobot.github@neeto.com"
+          persist-credentials: false
 
       - name: Setup NodeJS LTS version
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version-file: ".nvmrc"
 
-      - name: Setup the project
-        run: yarn install
+      - name: Check the version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(jq -r .version js/package.json)
+          TAGGED=$(git rev-parse --quiet --verify "refs/tags/v$VERSION^{commit}" || true)
+          if [ -n "$TAGGED" ] && [ "$TAGGED" != "$RELEASE_SHA" ]; then
+            echo "::error::v$VERSION already points to $TAGGED, not $RELEASE_SHA."
+            exit 1
+          fi
+
+          NPM=$(npm view neeto-jwt versions dist-tags.latest --json)
+          PUBLISHED=$(jq --arg version "$VERSION" '.versions | arrays | index($version) != null' <<< "$NPM")
+          LATEST=$(jq -r '."dist-tags.latest" | strings' <<< "$NPM")
+          if [ -z "$PUBLISHED" ] || [ -z "$LATEST" ]; then
+            echo "::error::Unexpected response from npm."
+            exit 1
+          fi
+
+          if [ "$PUBLISHED" = true ]; then
+            GIT_HEAD=$(npm view "neeto-jwt@$VERSION" gitHead)
+            if [ "$GIT_HEAD" != "$RELEASE_SHA" ]; then
+              echo "::error::npm has $VERSION from ${GIT_HEAD:-an unknown commit}, not $RELEASE_SHA."
+              exit 1
+            fi
+          elif [ "$(printf '%s\n' "$VERSION" "$LATEST" | sort -V | tail -n 1)" = "$LATEST" ]; then
+            echo "::warning::Not publishing $VERSION: npm already has $LATEST."
+            exit 0
+          else
+            NEEDED=$(.github/scripts/next_version.sh "$RELEASE_SHA")
+            if [ "$NEEDED" != "$VERSION" ]; then
+              echo "::warning::Not publishing $VERSION: the merged labels need ${NEEDED:-no release}."
+              exit 0
+            fi
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -z "$TAGGED" ]; then echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"; fi
 
       - name: Generate production build
-        run: yarn build
-
-      - name: Prefix version tag with "v"
-        run: yarn config set version-tag-prefix "v"
-
-      - name: Disable Git commit hooks
-        run: git config core.hooksPath /dev/null
-
-      - name: Bump the patch version and create git tag on release
-        if: ${{ contains(github.event.pull_request.labels.*.name, 'patch') }}
-        run: yarn version --patch
-
-      - name: Bump the minor version and create git tag on release
-        if: ${{ contains(github.event.pull_request.labels.*.name, 'minor') }}
-        run: yarn version --minor
-
-      - name: Bump the major version and create git tag on release
-        if: ${{ contains(github.event.pull_request.labels.*.name, 'major') }}
-        run: yarn version --major
-
-      - name: Get the package version from package.json
-        uses: tyankatsu0105/read-package-version-actions@v1
-        id: package-version
-
-      - name: Create a new version release commit
-        uses: EndBug/add-and-commit@290ea2c423ad77ca9c62ae0f5b224379612c0321 # v10
-        with:
-          message: "New version release"
-          push: false
-
-      - name: Rebase on latest main and push commit and tag
-        working-directory: ${{ github.workspace }}
+        if: ${{ steps.version.outputs.publish == 'true' }}
+        working-directory: ./js
         run: |
-          VERSION=$(node -p "require('./js/package.json').version")
-          git fetch origin main
-          git rebase origin/main
-          git tag -f "v${VERSION}"
-          git push --atomic origin HEAD:main "refs/tags/v${VERSION}"
+          yarn install --frozen-lockfile
+          yarn build
 
       - name: Publish the package on NPM
+        if: ${{ steps.version.outputs.publish == 'true' }}
+        working-directory: ./js
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          echo "//registry.npmjs.org/:_authToken=${{ secrets.NPM_TOKEN }}" > .npmrc
+          echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > .npmrc
           npm publish
+
+      # Last, so a tag always means the version is on npm. A rerun adds a tag that failed here.
+      - name: Tag the merged commit
+        if: ${{ steps.version.outputs.tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$RELEASE_SHA" --silent
+
+  # Runs after every merge and looks at all PRs since the last release, so a cancelled run loses nothing.
+  version_pr:
+    name: "Open or update the version PR"
+    needs: publish_js
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && github.event.pull_request.merged == true }}
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: version-pr
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Setup NodeJS LTS version
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Open or update the version PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOT_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          VERSION=$(.github/scripts/next_version.sh HEAD)
+          if [ -z "$VERSION" ]; then
+            echo "No version PR needed."
+            exit 0
+          fi
+          if [ "$VERSION" = "$(jq -r .version js/package.json)" ]; then
+            # Rerunning Publish only helps if a version PR set this version and its own commit still needs it.
+            SHA=$(git log -1 --format=%H -G'^  "version":' -- js/package.json)
+            FROM_VERSION_PR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq "any(.[]; .merge_commit_sha == \"$SHA\" and
+              .head.ref == \"bump-version\" and .user.login == \"github-actions[bot]\")")
+            PENDING=$(.github/scripts/next_version.sh "$SHA")
+            if [ "$FROM_VERSION_PR" != true ] || [ "$PENDING" != "$VERSION" ]; then
+              echo "::error::js/package.json already says $VERSION, but no release of it is pending. Set it back to the last released version in a PR; merging that opens a new version PR."
+              exit 1
+            fi
+            echo "The release of $VERSION is not finished. Rerun its Publish run if it failed; that also opens the next version PR."
+            exit 0
+          fi
+
+          OLD_SHA=$(git rev-parse --quiet --verify refs/remotes/origin/bump-version || true)
+          if [ -n "$OLD_SHA" ] && [ "$(git log -1 --format=%ae "$OLD_SHA")" != "$BOT_EMAIL" ]; then
+            echo "::error::The bump-version branch has someone else's commits. Rename or delete it, then rerun this job."
+            exit 1
+          fi
+
+          (cd js && npm version "$VERSION" --no-git-tag-version)
+          git config user.name "github-actions[bot]"
+          git config user.email "$BOT_EMAIL"
+          git checkout --no-track -B bump-version
+          git commit -m "Bump version to $VERSION" js/package.json
+          git push --force-with-lease="bump-version:$OLD_SHA" origin bump-version
+
+          TITLE="Bump version to $VERSION"
+          BODY="Merging this PR publishes v$VERSION to npm and tags it. It includes everything merged to main by then."
+          PR=$(gh pr list --head bump-version --base main --state open --json number,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
+          if [ -n "$PR" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$PR" -f title="$TITLE" -f body="$BODY" --silent
+          else
+            gh pr create --base main --head bump-version --title "$TITLE" --body "$BODY"
+          fi
