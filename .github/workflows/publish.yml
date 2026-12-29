@@ -1,7 +1,8 @@
 name: "Publish"
 on:
-  # Unlike pull_request, this can also write after a fork's PR is merged. Only merged code is checked out.
-  pull_request_target:
+  # A merged fork PR gets a read-only token here, so its release waits for the next merge from this repo.
+  # GitHub blocks pull_request_target on public repos.
+  pull_request:
     branches:
       - main
     types: [closed]
